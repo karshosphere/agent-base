@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 
-# Wrapper around docker commands to standardise devcontainer development
+# Wrapper around docker compose for the agent containers, one per project in ~/Blackwall
+# Run as d, through the shell function in the README, which also does the cd for d cd
 
-ACTION=$1
-[ $# -gt 0 ] && shift
+NAME=d
 
 # rendered from github, never a local copy, so only pushed template changes reach a project
 TEMPLATE=${DEVENV_TEMPLATE:-gh:karshosphere/agent-base}
@@ -14,93 +14,188 @@ CLAUDE_DIR=$HOME/.local/blackice/claude
 MANAGED_DIR=$HOME/.local/blackice/claude-managed
 VIMRC=$HOME/.local/blackice/configs/vim
 
+# the preview calls back into this script, so it needs a path fzf's shell can run
+SELF=$(command -v -- "$0" 2> /dev/null || echo "$0")
+
+RED=$'\033[31m'
+GREEN=$'\033[32m'
+YELLOW=$'\033[33m'
+GREY=$'\033[90m'
+BOLD=$'\033[1m'
+RESET=$'\033[0m'
+
+#-------------------------------------------------------------------------------
+# helper functions
+
+warn() {
+    echo "${RED}$NAME: $*${RESET}" >&2
+}
+
+die() {
+    warn "$@"
+    exit 1
+}
+
+# stands in for mapfile -t, which the bash 3.2 shipped with macOS lacks
+read_lines() {
+    local line
+    eval "$1=()"
+    while IFS= read -r line; do
+        eval "$1+=(\"\$line\")"
+    done
+}
+
 # a container can write the project's repositories, so their config must not run anything here
 untrusted_git() {
     GIT_CONFIG_NOSYSTEM=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"
 }
 
-# cd to project root if inside git repo
-if untrusted_git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    cd "$(untrusted_git rev-parse --show-toplevel)" || exit 1
-fi
-
-#-------------------------------------------------------------------------------
-# default behaviour (no args)
-
-if [ -z "$ACTION" ]; then
-    lazydocker
-    exit 0
-fi
-
-show_help() {
-cat <<'EOF'
-Usage: devenv [action] [args...]
-
-Actions:
-  init <NAME> [ARGS...] create project NAME in ~/Blackwall from the template,
-                        passing ARGS to copier copy
-  update [ARGS...]      apply template changes to this project and its container
-                        definition, passing ARGS to copier update
-  up                    start devcontainer (creates it if missing)
-  down                  stop devcontainer
-  restart               restart devcontainer
-  delete                remove devcontainer
-  logs                  follow devcontainer output
-  exec <CMD>            run CMD in devcontainer
-  claude-remote         run claude code with remote connection, named after the
-                        character when there is one; resumes the last session
-                        here when there is one from the last few hours
-  connect               open shell in devcontainer
-  list                  list docker containers
-
-Default:
-  <no action>           open lazydocker
-
-Notes:
-  - works from anywhere inside a project, so worktrees beside main/ share the
-    one container
-  - each project's compose.yaml, .env and copier answers live in
-    ~/.local/blackice/devenv/<slug>, part of a git repository no container can
-    change; the Dockerfile stays in the project's .shard folder
-  - every container shares ~/.local/blackice/claude, and reads the managed
-    settings in ~/.local/blackice/claude-managed read-only
-  - DEVENV_PROJECTS, DEVENV_HOME and DEVENV_TEMPLATE override the projects
-    folder, the compose files folder and the template
-EOF
-}
-
-error() {
-    echo -e "\033[31mError: $*\033[0m" >&2
-    exit 1
-}
-
-#-------------------------------------------------------------------------------
-# helper functions
-
 slugify() {
     echo "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]\{1,\}/-/g; s/^-*//; s/-*$//'
 }
 
+# fzf can only size itself against the whole screen, so ask the terminal which row the cursor is on
+free_lines() {
+    local rows row saved _
+    read -r rows _ < <(stty size < /dev/tty) || return 1
+    saved=$(stty -g < /dev/tty) || return 1
+    stty -icanon -echo < /dev/tty
+    printf '\033[6n' > /dev/tty
+    IFS='[;' read -r -d R -t 1 _ row _ < /dev/tty
+    stty "$saved" < /dev/tty
+    [[ $row =~ ^[0-9]+$ ]] || return 1
+    echo $(( rows - row + 1 ))
+}
+
+# every line below the cursor, but never fewer than 10, and 40% when the terminal will not say
+fzf_height() {
+    local lines
+    lines=$(free_lines 2> /dev/null) || { echo 40%; return; }
+    echo $(( lines < 10 ? 10 : lines ))
+}
+
+pick() {
+    command -v fzf > /dev/null || die "fzf is not installed"
+    fzf --height="$(fzf_height)" --border=rounded --preview-window=right:65% "$@"
+}
+
+#-------------------------------------------------------------------------------
+# projects
+
+# every folder in PROJECTS_DIR, hidden ones aside
+all_projects() {
+    local dir
+    for dir in "$PROJECTS_DIR"/*/; do
+        [[ -d $dir ]] && basename "$dir"
+    done
+}
+
+env_dir() {
+    echo "$ENVS_DIR/$(slugify "$1")"
+}
+
+# PROJECT_SLUG from .env, as init can be given a slug other than the folder's
+container_of() {
+    local name
+    name=$(sed -n 's/^PROJECT_SLUG=//p' "$(env_dir "$1")/.env" 2> /dev/null | head -n 1)
+    echo "${name:-$(slugify "$1")}"
+}
+
+# projects devenv made, which are the ones with a container definition
+container_projects() {
+    local name
+    all_projects | while IFS= read -r name; do
+        [[ -f $(env_dir "$name")/compose.yaml ]] && echo "$name"
+    done
+}
+
 # the folder directly inside PROJECTS_DIR that holds the current directory
-find_project_root() {
+current_project() {
     local projects here rest
-    projects=$(cd "$PROJECTS_DIR" 2>/dev/null && pwd -P) || return 1
+    projects=$(cd "$PROJECTS_DIR" 2> /dev/null && pwd -P) || return 1
     here=$(pwd -P)
     case "$here/" in
         "$projects"/?*/*) ;;
         *) return 1 ;;
     esac
     rest=${here#"$projects"/}
-    echo "$PROJECTS_DIR/${rest%%/*}"
+    echo "${rest%%/*}"
 }
 
-# sets PROJECT_DIR, ENV_DIR and COMPOSE_ARGS for the project holding the current directory
-require_env() {
-    PROJECT_DIR=$(find_project_root) \
-        || error "$PWD is not inside a project in $PROJECTS_DIR"
-    ENV_DIR="$ENVS_DIR/$(slugify "${PROJECT_DIR##*/}")"
-    [ -f "$ENV_DIR/compose.yaml" ] || error "no container definition in $ENV_DIR"
+# a folder name, or anything that names the same container, such as dotfiles for Dotfiles
+resolve() {
+    local name=$1 slug list candidate
+    list=$(cat)
+    if grep -qxF -- "$name" <<< "$list"; then
+        echo "$name"
+        return
+    fi
+    slug=$(slugify "$name")
+    [[ -n $slug ]] || return 1
+    while IFS= read -r candidate; do
+        [[ $(slugify "$candidate") == "$slug" || $(container_of "$candidate") == "$slug" ]] \
+            && { echo "$candidate"; return; }
+    done <<< "$list"
+    return 1
+}
+
+# name<TAB>state per container, one docker call for every project
+container_states() {
+    docker ps --all --format '{{.Names}}	{{.State}}' 2> /dev/null
+}
+
+state_of() {
+    awk -F '\t' -v name="$(container_of "$1")" '$1 == name { print $2; found = 1 } END { if (!found) print "none" }' <<< "$2"
+}
+
+# padded before the colour goes on, so the escape codes don't throw the columns out
+coloured_state() {
+    local width=${2:-0} label colour
+    case $1 in
+        running)        label=running colour=$GREEN ;;
+        none)           label='no container' colour=$GREY ;;
+        exited|created) label=stopped colour=$GREY ;;
+        *)              label=$1 colour=$YELLOW ;;
+    esac
+    printf '%s%-*s%s' "$colour" "$width" "$label" "$RESET"
+}
+
+# the current project first, then the rest; the preview shows each one's state
+project_lines() {
+    local list=$1 current
+    current=$(current_project)
+    {
+        grep -xF -- "$current" <<< "$list"
+        grep -vxF -- "$current" <<< "$list"
+    } | grep -v '^$'
+}
+
+# a cancelled picker returns nothing and succeeds, so callers treat Esc as nothing chosen
+pick_project() {
+    local list=$1
+    shift
+    project_lines "$list" | pick --preview "$(printf '%q' "$SELF") __preview {}" "$@" || true
+}
+
+# uses the project named on the command line when there is one, otherwise says so and opens the picker
+choose_project() {
+    local name=$1 list=$2 found
+    shift 2
+    if [[ -n $name ]]; then
+        found=$(resolve "$name" <<< "$list") && { echo "$found"; return; }
+        warn "$name: no such project in $PROJECTS_DIR"
+    fi
+    pick_project "$list" "$@"
+}
+
+# sets PROJECT, PROJECT_DIR, ENV_DIR, COMPOSE_ARGS and CONTAINER for one project
+use_project() {
+    PROJECT=$1
+    PROJECT_DIR=$PROJECTS_DIR/$1
+    ENV_DIR=$(env_dir "$1")
+    [[ -f $ENV_DIR/compose.yaml ]] || die "$1: no container definition in $ENV_DIR"
     COMPOSE_ARGS=(--project-directory "$ENV_DIR" -f "$ENV_DIR/compose.yaml")
+    CONTAINER=$(container_name)
 }
 
 compose() {
@@ -108,17 +203,42 @@ compose() {
     env -u PROJECT_ROOT -u PROJECT_SLUG -u CHARACTER -u CHARACTER_SLUG docker compose "${COMPOSE_ARGS[@]}" "$@"
 }
 
-get_container_name() {
-    local name
-    name=$(compose config 2>/dev/null \
-        | sed -n 's/^[[:space:]]*container_name:[[:space:]]*//p' \
-        | head -n 1 | tr -d "\"'[:space:]")
-    echo "${name:-$(slugify "${PROJECT_DIR##*/}")}"
+container_name() {
+    container_of "$PROJECT"
 }
 
-get_character() {
-    sed -n 's/^CHARACTER=//p' "$ENV_DIR/.env" | head -n 1
+character() {
+    sed -n 's/^CHARACTER=//p' "$ENV_DIR/.env" 2> /dev/null | head -n 1
 }
+
+is_running() {
+    [[ $(docker inspect --format '{{.State.Running}}' "$CONTAINER" 2> /dev/null) == true ]]
+}
+
+start() {
+    ensure_claude_dirs || die "could not create $CLAUDE_DIR and $MANAGED_DIR"
+    compose up -d
+}
+
+# where a command lands: the worktree you are in when it is this project's, otherwise main/
+workdir() {
+    if [[ $(current_project) == "$PROJECT" ]] && untrusted_git rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+        untrusted_git rev-parse --show-toplevel
+    elif [[ $(current_project) == "$PROJECT" ]]; then
+        pwd
+    elif [[ -d $PROJECT_DIR/main ]]; then
+        echo "$PROJECT_DIR/main"
+    else
+        echo "$PROJECT_DIR"
+    fi
+}
+
+header() {
+    echo "${BOLD}==> $1${RESET}"
+}
+
+#-------------------------------------------------------------------------------
+# template
 
 # these decide what the host runs, so they never stay where a container can write
 HOST_FILES=(compose.yaml .env .copier-answers.yml)
@@ -204,119 +324,347 @@ ensure_claude_dirs() {
         > "$MANAGED_DIR/managed-settings.json"
 }
 
+# a subshell, so each project's cleanup trap stays its own when several are updated
+update_project() (
+    # beside ENV_DIR rather than in /tmp, so files move back into the project by rename
+    work=$(mktemp -d "$ENVS_DIR/.update.XXXXXX") || exit 1
+    trap 'rm -rf "$work"' EXIT
+    stage_project "$work" || die "could not copy $PROJECT_DIR to update it"
+    copier update --trust --defaults "$work" \
+        || die "copier update failed for $PROJECT_DIR"
+    unstage_project "$work" || die "could not move the update into $PROJECT_DIR and $ENV_DIR"
+)
+
 #-------------------------------------------------------------------------------
-# actions
+# commands
 
-case "$ACTION" in
-    init)
-        [ -z "$1" ] && error "no project name provided"
+init() {
+    [[ -n $1 ]] || die "init: no project name provided"
+    local name=$1 slug
+    shift
+    slug=$(slugify "$name")
+    [[ -n $slug ]] || die "$name has no letters or digits to name the container after"
+    PROJECT=$name
+    PROJECT_DIR=$PROJECTS_DIR/$name
+    ENV_DIR=$ENVS_DIR/$slug
+    [[ -e $PROJECT_DIR ]] && die "$PROJECT_DIR already exists"
+    [[ -e $ENV_DIR ]] && die "$ENV_DIR already exists"
+    resolve "$name" < <(container_projects) > /dev/null && die "$name: another project already has the container $slug"
+    ensure_envs_repo || die "could not create a git repository in $ENVS_DIR"
+
+    # anything after the name goes to copier, e.g. --data fork_url=owner/repo
+    copier copy --trust --data projects_dir="$PROJECTS_DIR" --data project_name="$name" \
+        --data project_slug="$slug" "$@" "$TEMPLATE" "$PROJECT_DIR" \
+        || die "copier copy failed for $PROJECT_DIR"
+    move_host_files "$PROJECT_DIR" \
+        || die "could not move ${HOST_FILES[*]} from $PROJECT_DIR to $ENV_DIR"
+    commit_env "$slug: compose file and environment for $PROJECT_DIR" \
+        || die "could not commit $ENV_DIR in $ENVS_DIR"
+    ensure_claude_dirs || die "could not create $CLAUDE_DIR and $MANAGED_DIR"
+    echo "Start it with: $NAME up $name"
+}
+
+# a script cannot change its caller's directory, so this prints the path for a shell function to cd into
+cd_project() {
+    (( $# <= 1 )) || die "cd: takes one project at most"
+    local name
+    name=$(choose_project "$1" "$(all_projects)" --prompt='cd > ') || return 0
+    [[ -n $name ]] && echo "$PROJECTS_DIR/$name"
+}
+
+# the projects a lifecycle command acts on: --all, the ones named, or the ones picked
+targets() {
+    local action=$1 all=0 name found list states
+    shift
+    list=$(container_projects)
+    [[ -n $list ]] || die "no projects with a container definition in $ENVS_DIR"
+
+    local -a named=()
+    for name in "$@"; do
+        case $name in
+            --all) all=1 ;;
+            -*)    die "$action: unknown option $name" ;;
+            *)     named+=("$name") ;;
+        esac
+    done
+
+    if (( all )); then
+        states=$(container_states)
+        while IFS= read -r name; do
+            case $action in
+                # only running containers have anything to stop or restart
+                down|restart) [[ $(state_of "$name" "$states") == running ]] && echo "$name" ;;
+                delete)       [[ $(state_of "$name" "$states") != none ]] && echo "$name" ;;
+                *)            echo "$name" ;;
+            esac
+        done <<< "$list"
+        return
+    fi
+
+    # one unknown name sends the whole choice to the picker, so Esc there acts on nothing
+    local -a found_all=()
+    for name in "${named[@]}"; do
+        if found=$(resolve "$name" <<< "$list"); then
+            found_all+=("$found")
+        else
+            warn "$name: no such project in $PROJECTS_DIR"
+            pick_project "$list" --multi --prompt="$action > "
+            return
+        fi
+    done
+    (( ${#found_all[@]} )) && { printf '%s\n' "${found_all[@]}"; return; }
+    pick_project "$list" --multi --prompt="$action > "
+}
+
+lifecycle() {
+    local action=$1 all=0 arg
+    shift
+    for arg in "$@"; do [[ $arg == --all ]] && all=1; done
+
+    local picked
+    picked=$(targets "$action" "$@") || exit 1
+    [[ -n $picked ]] || return 0
+    local -a projects
+    read_lines projects <<< "$picked"
+
+    if [[ $action == delete ]] && (( all )); then
+        printf '  %s\n' "${projects[@]}"
+        read -rp "Delete these ${#projects[@]} containers? [y/N] " arg < /dev/tty
+        [[ $arg == [yY] ]] || return 0
+    fi
+
+    local project status=0
+    for project in "${projects[@]}"; do
+        (( ${#projects[@]} > 1 )) && header "$project"
+        use_project "$project"
+        case $action in
+            up)      start ;;
+            down)    compose stop ;;
+            restart) compose restart ;;
+            delete)  compose down ;;
+            update)  update_project ;;
+        esac || status=1
+    done
+    [[ $action == update ]] && echo "Review the changes with git diff in each project and $ENVS_DIR, then commit them."
+    return "$status"
+}
+
+# picks one project and sets it up with use_project
+single() {
+    local name=$1 prompt=$2 project
+    project=$(choose_project "$name" "$(container_projects)" --prompt="$prompt > ") || exit 0
+    [[ -n $project ]] || exit 0
+    use_project "$project"
+}
+
+name_pane() {
+    [[ -n $HERDR_PANE_ID ]] || return 0
+    "${HERDR_BIN_PATH:-herdr}" pane rename "$HERDR_PANE_ID" "$1" > /dev/null 2>&1
+}
+
+# herdr only takes an agent's name once it has seen the agent start, so this waits in the background
+name_agent() {
+    [[ -n $HERDR_PANE_ID ]] || return 0
+    local name tries=30
+    name=$(slugify "$1" | cut -c1-32)
+    [[ $name =~ ^[a-z] ]] || return 0
+    while (( tries-- )); do
+        sleep 1
+        "${HERDR_BIN_PATH:-herdr}" agent rename "$HERDR_PANE_ID" "$name" 2>&1 | grep -q '"agent_not_found"' || return 0
+    done
+}
+
+ensure_running() {
+    is_running && return
+    echo "Starting $CONTAINER" >&2
+    start > /dev/null || die "$PROJECT: could not start $CONTAINER"
+}
+
+# a leading word is the project; anything after it, or after --, goes to claude
+claude() {
+    local name=''
+    [[ -n $1 && $1 != -* ]] && { name=$1; shift; }
+    [[ $1 == -- ]] && shift
+    single "$name" claude
+    ensure_running
+    name_pane "$PROJECT"
+    name_agent "$PROJECT" > /dev/null 2>&1 < /dev/null &
+    # herdr only sees docker in front, so it is told which agent's screen to read
+    HERDR_AGENT=claude exec docker exec -ti -w "$PROJECT_DIR" "$CONTAINER" claude "$@"
+}
+
+claude_remote() {
+    [[ $1 == --all ]] && { remote_all; return; }
+    single "$1" claude-remote
+    ensure_running
+    remote_session
+}
+
+# one session per running container, each line marked with its project, until every one ends
+remote_all() {
+    local states name status=0 pid
+    local -a pids=()
+    states=$(container_states)
+    # background jobs ignore Ctrl-C in a script, so it is passed on to all of them
+    trap 'trap - INT TERM; kill 0' INT TERM
+    while IFS= read -r name; do
+        [[ $(state_of "$name" "$states") == running ]] || continue
+        ( set -o pipefail; { use_project "$name"; remote_session; } 2>&1 | label "$name" ) &
+        pids+=($!)
+    done < <(container_projects)
+    (( ${#pids[@]} )) || die "claude-remote: no running containers"
+    for pid in "${pids[@]}"; do
+        wait "$pid" || status=1
+    done
+    return "$status"
+}
+
+# read rather than awk, as mawk holds input back until a block fills
+label() {
+    local line
+    while IFS= read -r line || [[ -n $line ]]; do
+        printf '%s: %s\n' "$1" "$line"
+    done
+}
+
+remote_session() {
+    local name remote started status
+    name=$(character)
+    remote=(docker exec -w "$PROJECT_DIR" "$CONTAINER" claude remote-control --permission-mode auto --name "${name:-$CONTAINER}")
+    # --continue fails at once when nothing was recorded here recently; a later failure is a session ending
+    started=$SECONDS
+    "${remote[@]}" --continue && exit
+    status=$?
+    { (( status > 128 )) || (( SECONDS - started >= 10 )); } && exit "$status"
+    echo "Nothing to continue here, starting a new session" >&2
+    exec "${remote[@]}"
+}
+
+connect() {
+    single "$1" connect
+    ensure_running
+    exec docker exec -ti -w "$(workdir)" "$CONTAINER" bash
+}
+
+# d exec [project] -- command; without --, every word is the command and the project is picked
+exec_in() {
+    local name=''
+    if [[ $2 == -- ]]; then
         name=$1
+        shift 2
+    elif [[ $1 == -- ]]; then
         shift
-        slug=$(slugify "$name")
-        [ -n "$slug" ] || error "$name has no letters or digits to name the container after"
-        PROJECT_DIR="$PROJECTS_DIR/$name"
-        ENV_DIR="$ENVS_DIR/$slug"
-        [ -e "$PROJECT_DIR" ] && error "$PROJECT_DIR already exists"
-        [ -e "$ENV_DIR" ] && error "$ENV_DIR already exists"
-        ensure_envs_repo || error "could not create a git repository in $ENVS_DIR"
+    fi
+    (( $# )) || die "exec: no command provided"
+    single "$name" exec
+    ensure_running
+    # host and container paths are identical, so the working directory exists in both
+    exec docker exec -w "$(workdir)" "$CONTAINER" sh -c "$*"
+}
 
-        # anything after the name goes to copier, e.g. --data fork_url=owner/repo
-        copier copy --trust --data projects_dir="$PROJECTS_DIR" --data project_name="$name" \
-            --data project_slug="$slug" "$@" "$TEMPLATE" "$PROJECT_DIR" \
-            || error "copier copy failed for $PROJECT_DIR"
-        move_host_files "$PROJECT_DIR" \
-            || error "could not move ${HOST_FILES[*]} from $PROJECT_DIR to $ENV_DIR"
-        commit_env "$slug: compose file and environment for $PROJECT_DIR" \
-            || error "could not commit $ENV_DIR in $ENVS_DIR"
-        ensure_claude_dirs || error "could not create $CLAUDE_DIR and $MANAGED_DIR"
-        echo "Start the container with: cd $PROJECT_DIR && devenv up"
-        exit
-        ;;
+logs() {
+    local name=''
+    [[ -n $1 && $1 != -* ]] && { name=$1; shift; }
+    single "$name" logs
+    compose logs -f "$@"
+}
 
-    update|u)
-        require_env
-        # beside ENV_DIR rather than in /tmp, so files move back into the project by rename
-        work=$(mktemp -d "$ENVS_DIR/.update.XXXXXX") || exit 1
-        trap 'rm -rf "$work"' EXIT
-        stage_project "$work" || error "could not copy $PROJECT_DIR to update it"
-        copier update --trust --defaults "$@" "$work" \
-            || error "copier update failed for $PROJECT_DIR"
-        unstage_project "$work" || error "could not move the update into $PROJECT_DIR and $ENV_DIR"
-        echo "Review the changes with git diff in $PROJECT_DIR and $ENVS_DIR, then commit them."
-        exit
-        ;;
+list() {
+    local states name state
+    states=$(container_states)
+    printf "${BOLD}%-24s %-24s %-16s %s${RESET}\n" PROJECT CONTAINER STATE CHARACTER
+    while IFS= read -r name; do
+        [[ -n $name ]] || continue
+        ENV_DIR=$(env_dir "$name")
+        PROJECT=$name
+        state=$(state_of "$name" "$states")
+        printf '%-24s %-24s %s %s\n' "$name" "$(container_name)" "$(coloured_state "$state" 16)" "$(character)"
+    done < <(container_projects)
+}
 
-    start|up)
-        require_env
-        ensure_claude_dirs || error "could not create $CLAUDE_DIR and $MANAGED_DIR"
-        compose up -d
-        exit
-        ;;
+# fzf's preview for one project: its container, then what is in its folder
+preview() {
+    local states state
+    PROJECT=$1
+    PROJECT_DIR=$PROJECTS_DIR/$1
+    ENV_DIR=$(env_dir "$1")
+    if [[ -f $ENV_DIR/compose.yaml ]]; then
+        states=$(container_states)
+        state=$(state_of "$1" "$states")
+        echo "${BOLD}container${RESET}  $(container_name)  $(coloured_state "$state")"
+        [[ -n $(character) ]] && echo "${BOLD}character${RESET}  $(character)"
+        [[ $state == running ]] && docker ps --filter "name=^$(container_name)\$" --format '{{.Status}}' 2> /dev/null \
+            | sed "s/^/${BOLD}up for${RESET}     /"
+    else
+        echo "${GREY}no container definition${RESET}"
+    fi
+    echo
+    ls -A1 --color=always --group-directories-first "$PROJECT_DIR" 2> /dev/null
+}
 
-    stop|down)
-        require_env
-        compose stop
-        exit
-        ;;
+#-------------------------------------------------------------------------------
+# entry point
 
-    restart|r)
-        require_env
-        compose restart
-        exit
-        ;;
+usage() {
+    cat << EOF
+usage: $NAME <command> [options]
 
-    delete|rm)
-        require_env
-        compose down
-        exit
-        ;;
+Projects are folders in $PROJECTS_DIR, named as they are there; the container
+name works too. A missing or unknown name opens a picker, current project first.
 
-    logs)
-        require_env
-        compose logs -f "$@"
-        exit
-        ;;
+  cd [project]                  print the project's path, for a shell function to cd into
+  claude [project] [-- args]    run claude in the project's folder, starting its container if needed
+  claude-remote [project|--all] run claude remotely in the project's folder, resuming its last session,
+                                or in every running container
+  connect [project]             open a shell in the project's container
+  exec [project --] <command>   run a command in the project's container
+  logs [project] [args]         follow the container's output
 
-    claude-remote|cr)
-        require_env
-        container=$(get_container_name)
-        character=$(get_character)
-        remote=(docker exec -w "$PWD" "$container" claude remote-control --permission-mode auto --name "${character:-$container}")
-        # --continue fails at once when nothing was recorded here recently; a later failure is a session ending
-        started=$SECONDS
-        "${remote[@]}" --continue && exit
-        status=$?
-        { [ "$status" -gt 128 ] || [ $((SECONDS - started)) -ge 10 ]; } && exit "$status"
-        echo "Nothing to continue here, starting a new session" >&2
-        "${remote[@]}"
-        exit
-        ;;
+  up [projects] [--all]         start the picked containers, or every one
+  down [projects] [--all]       stop the picked containers, or every running one
+  restart [projects] [--all]    restart the picked containers, or every running one
+  delete [projects] [--all]     remove the picked containers, or every one after a confirmation
+  update [projects] [--all]     apply template changes to the picked projects, or every one
 
-    exec|e)
-        [ -z "$1" ] && error "no command provided"
-        require_env
-        # host and container paths are identical, so the current directory exists in both
-        docker exec -w "$PWD" "$(get_container_name)" sh -c "$*"
-        exit
-        ;;
+  init <name> [copier args]     create a project from the template
+  list                          list every project with its container and state
+  ui                            open lazydocker
 
-    connect|c)
-        require_env
-        docker exec -ti -w "$PWD" "$(get_container_name)" bash
-        exit
-        ;;
+Tab picks several projects where a command takes more than one.
+DEVENV_PROJECTS, DEVENV_HOME and DEVENV_TEMPLATE override the projects folder,
+the container definitions folder and the template.
+EOF
+}
 
-    list|l|ls)
-        docker container list --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
-        exit
-        ;;
+case $1 in
+    '')        usage; exit 0 ;;
+    -h|--help|help) usage; exit 0 ;;
+esac
 
-    --help|-h|help|h)
-        show_help
-        exit 0
-        ;;
+cmd=$1
+shift
 
+case $cmd in
+    cd)                         cd_project "$@" ;;
+    claude|cl)                  claude "$@" ;;
+    claude-remote|cr)           claude_remote "$@" ;;
+    connect|c)                  connect "$@" ;;
+    exec|e)                     exec_in "$@" ;;
+    logs)                       logs "$@" ;;
+    up|start)                   lifecycle up "$@" ;;
+    down|stop)                  lifecycle down "$@" ;;
+    restart|r)                  lifecycle restart "$@" ;;
+    delete|rm)                  lifecycle delete "$@" ;;
+    update|u)                   lifecycle update "$@" ;;
+    init)                       init "$@" ;;
+    list|l|ls)                  list ;;
+    ui)                         exec lazydocker ;;
+    __preview)                  preview "$@" ;;
+    # project names for the completion of a shell function such as the README's d
+    __projects)                 all_projects ;;
     *)
-        error "unknown action: $ACTION (see devenv help)"
+        warn "${cmd}: command not found"
+        usage >&2
+        exit 127
         ;;
 esac
