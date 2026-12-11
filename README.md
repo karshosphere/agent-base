@@ -13,7 +13,7 @@ commit history, in the `feat:`/`fix:`/`chore:`/`docs:` form the workflow asks fo
 is the record of what changed.
 
 An agent never edits what the template owns (its `CLAUDE.md`, `.gitignore` and
-the layout around `main/`) inside a project, where `devenv update` would overwrite
+the layout around `main/`) inside a project, where `d update` would overwrite
 it. When it thinks the base structure should change, it opens an issue on
 `karshosphere/agent-base` with the reason and a proposed diff, signed with its
 name, and tells you.
@@ -30,24 +30,56 @@ docker build -t agent-base:latest --build-arg UID="$(id -u)" --build-arg GID="$(
 ln -s "$PWD/devenv.sh" ~/.local/bin/devenv
 ```
 
-`devenv` runs from this clone rather than from GitHub, so pull it to pick up
-changes to `devenv.sh`.
+and a shell function, since a script cannot change its caller's directory and
+`d cd` needs to:
+
+```zsh
+d() {
+    if [[ $1 == cd ]]; then
+        local dir
+        dir=$(devenv "$@") && [[ -n $dir ]] && cd "$dir"
+    else
+        devenv "$@"
+    fi
+}
+```
+
+`d` runs from this clone rather than from GitHub, so pull it to pick up
+changes to `devenv.sh`. The pickers need `fzf`.
 
 ## Usage
 
 ```bash
-devenv init TokyoBurnNvim       # asks for the fork's URL
-cd ~/Blackwall/TokyoBurnNvim && devenv up && devenv claude-remote
+d init TokyoBurnNvim            # asks for the fork's URL
+d up TokyoBurnNvim && d claude-remote TokyoBurnNvim
 ```
 
 Anything after the name is passed to `copier copy`, so the fork can be given up
 front instead of at the prompt:
 
 ```bash
-devenv init repo --data fork_url=user/agent-repo
+d init repo --data fork_url=user/agent-repo
 ```
 
-Every `devenv` command works from anywhere inside a project folder.
+Every command works from anywhere and takes the project's folder name, or its
+container's. Leave it out, or get it wrong, and `d` opens a picker with the
+project you are in at the top. `up`, `down`, `restart`, `delete` and `update`
+take several projects, picked with Tab, or `--all`. `d` on its own lists every
+command; these are the ones that work on a single project:
+
+```
+d cd [project]                 cd into a project
+d claude [project] [-- args]   Claude Code in the project, starting its container if needed
+d claude-remote [project]      a remote session; --all opens one in every running container
+d connect [project]            a shell in the container, starting it if needed
+d exec [project --] <command>  a command in the container, starting it if needed
+d list                         every project with its container, state and character
+d ui                           lazydocker
+```
+
+Run inside a herdr pane, `d claude` names the pane and its agent after the
+project. `devenv __projects` lists the project names, for a shell's completion
+of `d`.
 
 ## The shard
 
@@ -60,11 +92,11 @@ session:
 .shard/Dockerfile       what the container image is built from
 ```
 
-The `character` answer names the remote connection that `devenv claude-remote`
+The `character` answer names the remote connection that `d claude-remote`
 opens, such as `Alt Cunningham`; without one the connection takes the container's
 name. Only a short name is accepted.
 
-`devenv claude-remote` reattaches to the remote session it last ran in the same
+`d claude-remote` reattaches to the remote session it last ran in the project's
 folder, when there is one from the last few hours, so restarting or updating a
 container does not lose it. Otherwise it starts a new session and says so. Its
 sessions run in auto permission mode.
@@ -75,9 +107,11 @@ commits are signed `agent <agent@kaerosol.bot>`. Your own `~/.gitconfig` is
 never mounted, so its identity and settings stay on the host.
 
 ```bash
-devenv init repo --data fork_url=user/agent-repo --data "character=Alt Cunningham"
-devenv update --data "character=Alt Cunningham"     # for an existing project
+d init repo --data fork_url=user/agent-repo --data "character=Alt Cunningham"
 ```
+
+To change the character of an existing project, edit `character` in its
+`.copier-answers.yml` in `~/.local/blackice/devenv/<slug>`, then run `d update`.
 
 The answer is kept in the copier answers file and `.env` beside the compose file,
 where agents cannot write. Inside, the container's hostname is the project's slug.
@@ -91,11 +125,11 @@ where agents cannot write. Inside, the container's hostname is the project's slu
 ~/.local/blackice/configs/vim      a file, mounted read-only into every container as ~/.vimrc
 ```
 
-`devenv init` renders the whole template into `~/Blackwall/<name>`, then moves
+`d init` renders the whole template into `~/Blackwall/<name>`, then moves
 `compose.yaml`, `.env` and `.copier-answers.yml` out to
 `~/.local/blackice/devenv/<slug>` and commits them
 there. That folder is one git repository for every project, created by the first
-`devenv init`. Nothing running in a container can change the compose file, so
+`d init`. Nothing running in a container can change the compose file, so
 it cannot change what the host runs. `.env` holds the project's absolute path,
 so the compose file works from where it now lives.
 
@@ -139,7 +173,7 @@ in once, inside any container, covers them all, remote-control included.
 The cost is that any agent can read and rewrite every other project's sessions,
 memory and history, along with the shared login. The managed settings limit what
 it can do with that. They take precedence over everything else and cannot be
-changed from inside a container. `devenv` creates `managed-settings.json` on
+changed from inside a container. `d` creates `managed-settings.json` on
 first use with:
 
 ```json
@@ -169,8 +203,8 @@ projects as soon as its release is tagged.
 
 Every merge to `main` is released. Once every CI check passes, the `tag` job
 publishes the merged commit as a GitHub release, tagged with the next
-`vMAJOR.MINOR.PATCH` after the latest one, and the next `devenv init` or
-`devenv update` uses it. The release notes are the merged pull request's
+`vMAJOR.MINOR.PATCH` after the latest one, and the next `d init` or
+`d update` uses it. The release notes are the merged pull request's
 description, or each pull request's in turn when several merged since the last
 release, so pull request descriptions are written for someone reading the
 release. Nothing is bumped by hand; the version comes from the commits since the
@@ -195,22 +229,21 @@ description is only ever written into the notes, never run. If the repository or
 organisation limits what workflows may write, or protects tags with a ruleset,
 allow GitHub Actions to create releases and `v*` tags.
 
-To try a template branch before it is merged, point `devenv` at the fork and the
+To try a template branch before it is merged, point `d` at the fork and the
 branch:
 
 ```bash
-DEVENV_TEMPLATE=gh:karshPrime/agent-base devenv init repo --vcs-ref <branch>
+DEVENV_TEMPLATE=gh:karshPrime/agent-base d init repo --vcs-ref <branch>
 ```
 
-To pick up template changes, run `devenv update` anywhere in the project, then
-review and commit the result in both the project folder and `~/.local/blackice/devenv`.
-Copier works on a copy of the project's files with a fresh git repository, so
-nothing in the project's own `.git` runs on the host, and the results are moved
-back. The project's `.git` is never copied, even when it is a file, and a
-symlinked file at the project's root stops the update. Anything after
-`update` is passed to copier. A file the template drops or renames, such as the
-old `AGENTS.md`, is removed from the project; anything the template never had is
-left alone.
+To pick up template changes, run `d update` with the projects to update, or
+`--all`, then review and commit the result in both the project folder and
+`~/.local/blackice/devenv`. Copier works on a copy of the project's files with a
+fresh git repository, so nothing in the project's own `.git` runs on the host,
+and the results are moved back. The project's `.git` is never copied, even when
+it is a file, and a symlinked file at the project's root stops the update. A file
+the template drops or renames, such as the old `AGENTS.md`, is removed from the
+project; anything the template never had is left alone.
 
 ## CI
 
